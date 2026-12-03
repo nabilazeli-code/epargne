@@ -185,6 +185,14 @@ summary{ cursor:pointer; font-weight:700; color:var(--save); }
 .fixed-row{ display:grid; grid-template-columns:1fr 110px 36px; gap:6px; margin-bottom:6px; align-items:center; }
 .fixed-row button{ border:0; background:transparent; color:var(--muted); height:36px; border-radius:8px; font-size:1.1rem; }
 .total-line{ display:flex; justify-content:space-between; font-size:.9rem; margin:8px 0 0; }
+.check{ display:flex; align-items:center; gap:10px; margin:16px 0 4px; font-weight:700; font-size:.95rem; cursor:pointer; }
+.check input{ width:20px; height:20px; accent-color:var(--save); margin:0; flex:none; }
+.bonusbox{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:2px 14px 14px; margin-top:8px; }
+.monthgrid{ display:grid; grid-template-columns:repeat(4,1fr); gap:6px; }
+.monthgrid button{ border:1px solid var(--line-strong); background:transparent; border-radius:999px; padding:7px 4px; font-size:.88rem; }
+.monthgrid button[aria-pressed="true"]{ background:var(--ink); color:var(--paper); border-color:var(--ink); }
+.presets{ display:flex; gap:6px; flex-wrap:wrap; }
+.presets .ghost{ padding:6px 10px; font-size:.85rem; }
 .actions{ display:flex; gap:8px; flex-wrap:wrap; }
 .minbox{ background:var(--card); border:1px solid var(--line); border-left:4px solid var(--save); border-radius:4px 12px 12px 4px; padding:14px 16px; }
 .minbig{ font-family:var(--serif); font-size:2.2rem; line-height:1.15; margin:4px 0 8px; overflow-wrap:anywhere; }
@@ -349,7 +357,7 @@ const state = {
   syncNote:'', lastDeleted:null
 };
 function defaultSettings(){
-  return { goal:{name:'', target:0, initial:0, deadline:'', monthlyTarget:0}, income:0, fixed:[], startMonth:curKey(), startDate:todayStr(), currency:'EUR' };
+  return { goal:{name:'', target:0, initial:0, deadline:'', monthlyTarget:0}, income:0, bonus:{on:false, amount:0, months:[]}, fixed:[], startMonth:curKey(), startDate:todayStr(), currency:'EUR' };
 }
 function ensureSettings(){
   if (!state.settings) { state.settings = defaultSettings(); persist('settings'); }
@@ -357,6 +365,40 @@ function ensureSettings(){
 }
 const S = () => state.settings || defaultSettings();
 const fixedTotal = () => sum(S().fixed || [], f => num(f.amount));
+
+/* ---------- Prime régulière : certains mois, le salaire est plus élevé ---------- */
+const MONTHS_SHORT = Array.from({length:12}, (_, i) => cap(new Intl.DateTimeFormat('fr-FR', {month:'short'}).format(new Date(2026, i, 1))));
+const MONTHS_LONG = Array.from({length:12}, (_, i) => new Intl.DateTimeFormat('fr-FR', {month:'long'}).format(new Date(2026, i, 1)));
+// La prime n'est prise en compte que si elle est activée, avec un montant et au moins un mois
+function bonusCfg(s){
+  const b = (s || S()).bonus;
+  return b && b.on && num(b.amount) > 0 && b.months && b.months.length ? b : null;
+}
+function bonusFor(k, s){ const b = bonusCfg(s); return b && b.months.map(Number).indexOf(pk(k).m) >= 0 ? num(b.amount) : 0; }
+// Salaire prévu pour un mois donné : salaire de base, plus la prime si elle tombe ce mois-là
+function plannedIncome(k, s){ return num((s || S()).income) + bonusFor(k, s); }
+// Revenu moyen sur l'année, prime comprise
+function avgIncome(s){ const b = bonusCfg(s); return num((s || S()).income) + (b ? num(b.amount) * b.months.length / 12 : 0); }
+// Durée du cycle de la prime (2 pour « un mois sur deux ») : sert à mesurer le rythme d'épargne sur des cycles complets
+function bonusPeriod(s){
+  const b = bonusCfg(s); if (!b) return 1;
+  const has = m => b.months.map(Number).indexOf(m) >= 0;
+  for (const p of [1, 2, 3, 4, 6]) {
+    let ok = true;
+    for (let m = 1; m <= 12 && ok; m++) if (has(m) !== has((m - 1 + p) % 12 + 1)) ok = false;
+    if (ok) return p;
+  }
+  return 12;
+}
+function nextBonusKey(fromKey, s){
+  if (!bonusCfg(s)) return null;
+  for (let i = 0; i < 12; i++) { const k = addMonths(fromKey, i); if (bonusFor(k, s) > 0) return k; }
+  return null;
+}
+function listMonths(ms){
+  const w = ms.slice().sort((a, b) => a - b).map(m => MONTHS_LONG[m - 1]);
+  return w.length > 1 ? w.slice(0, -1).join(', ') + ' et ' + w[w.length - 1] : (w[0] || '');
+}
 
 /* ---------- Stockage : uniquement sur ce téléphone ---------- */
 const BK_KEY = 'carnet-epargne-derniere-copie';
@@ -408,7 +450,12 @@ function closePastMonths(){
 function monthData(key){
   const doc = state.months[key];
   const live = key === curKey() || !doc;
-  const income = live ? num(S().income) : num(doc.income != null ? doc.income : S().income);
+  // Salaire du mois : corrigé à la main, sinon prévu (base + prime éventuelle), sinon figé à la clôture du mois
+  const manual = !!(doc && doc.incomeManual);
+  let income, bonus;
+  if (manual) { income = num(doc.income); bonus = 0; }
+  else if (live) { income = plannedIncome(key); bonus = bonusFor(key); }
+  else { income = num(doc.income != null ? doc.income : S().income); bonus = num(doc.bonus); }
   const fixed = live ? fixedTotal() : num(doc.fixedTotal != null ? doc.fixedTotal : fixedTotal());
   const entries = (doc && doc.entries) || [];
   let spent = 0, extra = 0;
@@ -419,7 +466,7 @@ function monthData(key){
   const firstDay = (sd && key === S().startMonth) ? parseInt(sd.slice(8, 10), 10) : 1;
   const f = (n - firstDay + 1) / n;
   const inc = income * f, fix = fixed * f;
-  return { key, income:inc, fixed:fix, extra, spent, entries, firstDay, f, partial: f < 1, savings: inc + extra - fix - spent };
+  return { key, income:inc, incomeFull:income, bonus, manual, fixed:fix, extra, spent, entries, firstDay, f, partial: f < 1, savings: inc + extra - fix - spent };
 }
 
 function compute(){
@@ -440,11 +487,23 @@ function compute(){
   const deadlineKey = g.deadline ? g.deadline.slice(0, 7) : null;
   const monthsLeft = deadlineKey ? mdiff(ck, deadlineKey) + 1 : null;
   const deadlinePassed = !!deadlineKey && monthsLeft <= 0;
-  let required;
-  if (remainingStart <= 0) required = 0;
-  else if (deadlineKey && !deadlinePassed) required = remainingStart / monthsLeft;
-  else if (deadlinePassed) required = remainingStart;
-  else required = num(g.monthlyTarget);
+  // requiredAvg : épargne moyenne par mois. required : épargne de CE mois.
+  // Quand le salaire varie (prime), on lisse : le budget du quotidien reste le même chaque mois,
+  // les mois avec prime on met plus de côté, les autres mois un peu moins.
+  const avgInc = avgIncome();
+  let required, requiredAvg;
+  if (remainingStart <= 0) required = requiredAvg = 0;
+  else if (deadlineKey && !deadlinePassed) {
+    requiredAvg = remainingStart / monthsLeft;
+    let tot = cur.incomeFull;
+    for (let i = 1; i < monthsLeft; i++) tot += plannedIncome(addMonths(ck, i));
+    required = Math.max(0, requiredAvg + cur.incomeFull - tot / monthsLeft);
+  }
+  else if (deadlinePassed) required = requiredAvg = remainingStart;
+  else {
+    requiredAvg = num(g.monthlyTarget);
+    required = requiredAvg > 0 ? Math.max(0, requiredAvg + cur.incomeFull - avgInc) : 0;
+  }
 
   const available = cur.income + cur.extra - cur.fixed;
   const requiredNow = required * cur.f;
@@ -463,10 +522,17 @@ function compute(){
   projSpent = Math.max(projSpent, cur.spent);
   const curProjected = available - projSpent;
 
-  const recent = past.slice(-3);
+  // Rythme d'épargne : moyenne des derniers mois, sur des cycles de prime complets
+  // (sinon un mois avec prime ferait croire à un rythme plus élevé qu'en réalité)
+  const per = bonusPeriod();
+  let win = per * Math.ceil(3 / per);
+  if (past.length < win && past.length >= per) win = Math.floor(past.length / per) * per;
+  const recent = past.slice(-win);
+  const fullCycles = recent.length % per === 0;
+  const norm1 = m => fullCycles ? m.savings : m.savings + (avgInc - m.incomeFull) * m.f;
   const rateFromPast = recent.length > 0;
   const enough = rateFromPast || elapsed >= 7;
-  const rate = rateFromPast ? sum(recent, m => m.savings) / sum(recent, m => m.f) : (enough ? curProjected / cur.f : null);
+  const rate = rateFromPast ? sum(recent, norm1) / sum(recent, m => m.f) : (enough ? curProjected / cur.f + (avgInc - cur.incomeFull) : null);
   let etaKey = null, reachable = true, monthsNeeded = null;
   if (remaining <= 0) etaKey = ck;
   else if (rate == null) { /* pas encore assez de données */ }
@@ -480,7 +546,7 @@ function compute(){
   const plannedPct = Math.max(0, endPct - pct);
 
   return { s, g, ck, past, pastSavings, target, saved, remaining, savedStart, remainingStart, curMoves, endOfMonth, cur, day, n, deadlineKey, monthsLeft, deadlinePassed,
-    required, requiredNow, available, variableBudget, spentBefore, spentToday, daysLeft, todayBudget, leftToday, leftMonth, plannedDaily,
+    required, requiredAvg, avgInc, rateMonths: recent.length, requiredNow, available, variableBudget, spentBefore, spentToday, daysLeft, todayBudget, leftToday, leftMonth, plannedDaily,
     curProjected, rate, rateFromPast, enough, elapsed, etaKey, reachable, monthsNeeded, delay, pct, plannedPct };
 }
 
@@ -489,7 +555,7 @@ function status(c){
   if (c.remaining <= 0) return {cls:'ok', text:'Objectif atteint'};
   if (c.deadlinePassed) return {cls:'bad', text:'Date limite dépassée'};
   if (!c.reachable) return {cls:'bad', text:'Rythme insuffisant'};
-  if (c.rate == null) return {cls:'', text: c.required > 0 ? 'Plan : ' + money(c.required, true) + ' par mois' : 'Rythme bientôt calculé'};
+  if (c.rate == null) return {cls:'', text: c.requiredAvg > 0 ? 'Plan : ' + money(c.requiredAvg, true) + ' par mois' : 'Rythme bientôt calculé'};
   if (c.deadlineKey) {
     if (c.delay > 0) return {cls:'bad', text:'En retard de ' + dur(c.delay)};
     if (c.delay < 0) return {cls:'ok', text:'En avance de ' + dur(c.delay)};
@@ -584,6 +650,19 @@ function viewToday(){
   if (c.variableBudget < 0 && c.remaining > 0) {
     warn = '<p class="small neg" style="margin-top:10px">Ton objectif demande de mettre ' + money(c.requiredNow, true) + ' de côté ce mois-ci, plus que ce qui reste après tes charges fixes (' + money(c.available, true) + '). Repousse la date ou baisse le montant dans les réglages.</p>';
   }
+  // Mois avec ou sans prime : on explique pourquoi l'épargne du mois change
+  let bonusNote = '';
+  if (bonusCfg() && !c.cur.manual && c.remaining > 0) {
+    const diff = c.required - c.requiredAvg;
+    if (c.cur.bonus > 0) {
+      bonusNote = '<p class="hint">Ce mois-ci, ta prime de ' + money(c.cur.bonus, true) + ' est comptée dans tes revenus' +
+        (diff > 0.5 ? ' : tu mets ' + money(diff, true) + ' de plus de côté, pour garder le même budget du quotidien les mois sans prime.' : '.') + '</p>';
+    } else {
+      const nk = nextBonusKey(addMonths(c.ck, 1));
+      bonusNote = '<p class="hint">Pas de prime ce mois-ci' + (nk ? ' (prochaine en ' + monthLabel(nk).toLowerCase() + ')' : '') +
+        (diff < -0.5 ? ' : tu mets ' + money(-diff, true) + ' de moins de côté, ta prochaine prime compensera.' : '.') + '</p>';
+    }
+  }
   return heroHTML(c) +
     '<section class="today block" aria-labelledby="today-h">' +
       '<h2 id="today-h" class="sr">Budget du jour</h2>' +
@@ -599,6 +678,7 @@ function viewToday(){
         '<div class="bar' + (c.leftMonth < 0 ? ' over' : '') + '"><span style="width:' + monthPct.toFixed(1) + '%"></span></div>' +
         '<div class="split"><span>Dépensé ce mois ' + money(c.cur.spent) + '</span><span>Budget ' + money(Math.max(0, c.variableBudget)) + '</span></div>' +
         (c.requiredNow > 0 ? '<p class="hint">Ce budget tient compte des ' + money(c.requiredNow, true) + ' à mettre de côté ce mois-ci pour ton objectif' + (c.cur.partial ? ' (au prorata, puisque ton suivi a commencé le ' + c.cur.firstDay + ')' : '') + '.</p>' : '') +
+        bonusNote +
         warn +
       '</div>' +
     '</section>' +
@@ -696,6 +776,17 @@ function viewMonth(){
   const savingsLabel = isCur ? 'Économie à ce jour' : 'Économie du mois';
   const excluded = k < S().startMonth;
 
+  // Salaire du mois, avec possibilité de le corriger (heures sup, absence, prime différente…)
+  const canFix = !!state.settings && !excluded && k <= ck;
+  const salaryHTML = canFix ?
+    '<p class="small" style="margin-top:10px">Salaire ' + (isCur ? 'prévu ce mois-ci' : 'du mois') + ' : <strong>' + money(md.incomeFull) + '</strong>' +
+      (md.bonus > 0 ? ' (dont prime ' + money(md.bonus) + ')' : '') + (md.manual ? ' <span class="muted">· corrigé par toi</span>' : '') + '.</p>' +
+    '<details><summary>Corriger le salaire de ce mois</summary>' +
+      '<p class="small" style="margin-top:8px">Si tu as touché un autre montant que prévu (heures sup, absence, prime différente…), saisis ici le salaire net reçu ce mois-ci, prime comprise.</p>' +
+      '<div class="row2"><input id="fix-income" class="field" inputmode="decimal" placeholder="Salaire reçu (' + esc(curSymbol()) + ')" aria-label="Salaire net reçu ce mois-ci"><button class="ghost" data-action="fixincome">Enregistrer</button></div>' +
+      (md.manual ? '<button class="linkbtn" data-action="resetincome">Revenir au montant prévu</button>' : '') +
+    '</details>' : '';
+
   return '<div class="switch">' +
       '<button data-action="mprev" aria-label="Mois précédent">‹</button>' +
       '<h2>' + monthLabel(k) + '</h2>' +
@@ -710,6 +801,7 @@ function viewMonth(){
     (isCur && c ? '<p class="hint" style="margin-top:8px">' + (c.elapsed < 7 ? 'Si tu respectes ton budget du jour, tu finiras le mois avec ' : 'Au rythme actuel, tu devrais finir le mois avec ') + money(c.curProjected, true) + ' d’économie' + (c.requiredNow > 0 ? ' (il en faut ' + money(c.requiredNow, true) + ' pour ton objectif)' : '') + '.</p>' : '') +
     (md.partial ? '<p class="hint" style="margin-top:8px">Ton suivi a commencé le ' + md.firstDay + ' : revenus et charges de ce mois sont comptés au prorata des jours suivis.</p>' : '') +
     (excluded ? '<p class="hint" style="margin-top:8px">Ce mois est antérieur au début de ton suivi : il n’est pas compté dans ton épargne.</p>' : '') +
+    salaryHTML +
     '<section class="block" aria-labelledby="ch-h"><h2 id="ch-h">Dépenses par jour</h2>' + chartHTML(md, line, lineLabel) +
       '<p class="small" style="margin-top:10px">Moyenne : <strong>' + money(avg) + '</strong> par jour' + (topDay ? ', jour le plus chargé : ' + esc(dayLabel(topDay).toLowerCase()) + ' (' + money(byDay[topDay]) + ')' : '') + '.</p>' +
       cmp +
@@ -738,13 +830,19 @@ function viewGoal(){
     facts.push(['Date visée', dateLong(c.g.deadline)]);
     if (!c.deadlinePassed) facts.push(['Mois restants (celui-ci compris)', String(c.monthsLeft)]);
   }
-  if (c.required > 0) {
-    facts.push(['À mettre de côté par mois', money(c.required)]);
-    facts.push(['Soit par jour', money(c.required / 30.44)]);
-    if (num(c.s.income) > 0) facts.push(['Part de ton salaire', Math.round(c.required / num(c.s.income) * 100) + '\u00a0%']);
+  const hasBonus = !!bonusCfg();
+  if (c.requiredAvg > 0 || c.required > 0) {
+    // Avec une prime, l'épargne de ce mois diffère de la moyenne : on affiche les deux
+    if (Math.abs(c.required - c.requiredAvg) > 0.5) {
+      facts.push(['À mettre de côté ce mois-ci', money(c.required)]);
+      facts.push(['En moyenne par mois', money(c.requiredAvg)]);
+    } else facts.push(['À mettre de côté par mois', money(c.requiredAvg)]);
+    facts.push(['Soit par jour', money(c.requiredAvg / 30.44)]);
+    if (c.avgInc > 0) facts.push([hasBonus ? 'Part de ton revenu moyen' : 'Part de ton salaire', Math.round(c.requiredAvg / c.avgInc * 100) + ' %']);
   }
+  if (hasBonus) facts.push(['Revenu moyen, prime comprise', money(c.avgInc) + ' par mois']);
   if (c.rate == null) facts.push(['Ton rythme d’épargne', 'Calculé après 7 jours de suivi']);
-  else facts.push([c.rateFromPast ? 'Ton rythme (moyenne sur ' + Math.min(3, c.past.length) + ' mois)' : 'Ton rythme estimé', money(c.rate) + ' par mois']);
+  else facts.push([c.rateFromPast ? 'Ton rythme (moyenne sur ' + c.rateMonths + ' mois)' : 'Ton rythme estimé', money(c.rate) + ' par mois']);
   if (c.remaining > 0 && c.rate != null) facts.push(['Date estimée à ce rythme', c.reachable ? monthLabel(c.etaKey) : 'Pas atteignable']);
 
   // Explication
@@ -754,7 +852,7 @@ function viewGoal(){
   else if (c.rate == null && !c.deadlinePassed) ex = 'Note tes dépenses chaque jour : après 7 jours de suivi, l’appli estime ton rythme réel et ta date d’arrivée. En attendant, respecte ton budget du jour pour rester dans le plan.';
   else if (c.deadlinePassed) { exBad = true; ex = 'La date visée est passée. Choisis une nouvelle date dans les réglages pour recalculer ton plan.'; }
   else if (c.deadlineKey) {
-    const gap = c.required - c.rate;
+    const gap = c.requiredAvg - c.rate;
     if (c.delay > 0) { exBad = true; ex = 'Pour arriver à temps, il te faudrait économiser environ ' + money(Math.max(gap, 0), true) + ' de plus par mois, soit à peu près ' + money(Math.max(gap, 0) / 30.44) + ' de moins dépensés chaque jour.'; }
     else ex = 'Tu es sur la bonne voie. En gardant ce rythme, tu atteins ton objectif en ' + monthLabel(c.etaKey).toLowerCase() + (c.delay < 0 ? ', soit ' + dur(c.delay) + ' avant la date visée.' : ', comme prévu.');
   } else {
@@ -769,7 +867,7 @@ function viewGoal(){
   }).join('');
 
   // Simulateur
-  const base = Math.max(c.required, Math.abs(c.rate || 0), num(c.s.income) * 0.25, 100);
+  const base = Math.max(c.requiredAvg, Math.abs(c.rate || 0), c.avgInc * 0.25, 100);
   const mag = Math.pow(10, Math.floor(Math.log10(base)));
   const simMax = Math.ceil(base / mag) * mag;
   const step = Math.max(1, simMax / 100);
@@ -780,7 +878,7 @@ function viewGoal(){
   const hist = '<div class="tablewrap"><table><thead><tr><th>Mois</th><th>Revenus</th><th>Dépenses</th><th>Économie</th></tr></thead><tbody>' +
     rows.map(m => '<tr><td>' + monthShort(m.key) + (m.key === c.ck ? ' <span class="muted">en cours</span>' : '') + '</td><td>' + money(m.income + m.extra, true) + '</td><td>' + money(m.fixed + m.spent, true) + '</td><td class="' + (m.savings >= 0 ? 'pos' : 'neg') + '">' + money(m.savings, true) + '</td></tr>').join('') +
     '</tbody><tfoot><tr><td>Mois terminés</td><td></td><td></td><td class="' + (c.pastSavings >= 0 ? 'pos' : 'neg') + '">' + money(c.pastSavings, true) + '</td></tr></tfoot></table></div>' +
-    '<p class="hint">Les dépenses incluent les charges fixes. Tes dépenses et rentrées sont déduites ou ajoutées à ton épargne dès que tu les notes. Ton salaire, moins tes charges fixes, s’ajoute à la fin de chaque mois, même un mois où tu n’as rien noté.</p>';
+    '<p class="hint">Les dépenses incluent les charges fixes. Tes dépenses et rentrées sont déduites ou ajoutées à ton épargne dès que tu les notes. Ton salaire' + (hasBonus ? ' (avec ta prime les mois où elle tombe)' : '') + ', moins tes charges fixes, s’ajoute à la fin de chaque mois, même un mois où tu n’as rien noté.</p>';
 
   return heroHTML(c) +
     '<section class="block" aria-labelledby="pl-h"><h2 id="pl-h">Ton plan</h2>' +
@@ -807,7 +905,7 @@ function simText(){
   const c = compute();
   const extra = state.sim;
   $('#sim-val').textContent = '+' + money(extra, true);
-  const baseRate = c.rate != null ? c.rate : c.required;
+  const baseRate = c.rate != null ? c.rate : c.requiredAvg;
   const newRate = baseRate + extra;
   if (extra <= 0) { out.textContent = 'Fais glisser pour voir l’effet d’un effort supplémentaire sur ta date d’arrivée.'; return; }
   if (newRate <= 0) { out.textContent = 'Même avec cet effort, ton rythme reste négatif. Il faut aller plus loin.'; return; }
@@ -841,8 +939,18 @@ function effortLevel(pct){
 function minPanelHTML(){
   const d = state.draft; if (!d) return '';
   const g = d.goal;
-  const target = num(g.target), income = num(d.income);
-  if (!(target > 0) || !(income > 0)) return '<p class="hint">Indique ton salaire et le montant de ton objectif : l’appli calcule tout de suite le minimum à mettre de côté.</p>';
+  const target = num(g.target), base = num(d.income);
+  // Avec une prime, les calculs se font sur le revenu moyen (prime comprise)
+  const income = avgIncome(d);
+  const bc = bonusCfg(d);
+  const incWord = bc ? 'ton revenu moyen' : 'ton salaire';
+  // « En pratique » : ce qu'il faut mettre de côté les mois avec et sans prime, pour un budget du quotidien stable
+  const splitLine = per => {
+    if (!bc || !(per > 0)) return '';
+    const bAvg = income - base;
+    return '<p class="small" style="margin-top:8px">En pratique : <strong>' + money(Math.ceil(per + num(bc.amount) - bAvg)) + '</strong> les mois avec prime et <strong>' + money(Math.max(0, Math.ceil(per - bAvg))) + '</strong> les autres mois. Ton budget du quotidien reste ainsi le même toute l’année.</p>';
+  };
+  if (!(target > 0) || !(base > 0)) return '<p class="hint">Indique ton salaire et le montant de ton objectif : l’appli calcule tout de suite le minimum à mettre de côté.</p>';
   const after = income - sum(d.fixed || [], f => num(f.amount));
   const saved = num(g.initial) + pastSavingsTotal();
   const remaining = Math.max(0, target - saved);
@@ -858,9 +966,10 @@ function minPanelHTML(){
     const lvl = effortLevel(pct);
     html += '<p class="small">Pour atteindre ' + money(target) + ' d’ici le ' + dateLong(g.deadline) + savedNote + ', tu dois économiser au minimum</p>' +
       '<p class="minbig">' + money(Math.ceil(per)) + ' <span>par mois</span></p>' +
-      '<p class="small">Soit ' + money(per * 12 / 52) + ' par semaine ou ' + money(per / 30.44) + ' par jour, pendant ' + dur(months) + '. Cela représente <strong>' + Math.round(pct) + '&nbsp;%</strong> de ton salaire.</p>' +
+      '<p class="small">Soit ' + money(per * 12 / 52) + ' par semaine ou ' + money(per / 30.44) + ' par jour, pendant ' + dur(months) + '. Cela représente <strong>' + Math.round(pct) + '&nbsp;%</strong> de ' + incWord + '.</p>' +
+      splitLine(per) +
       '<span class="chip ' + lvl.cls + '">' + lvl.text + '</span>';
-    if (after <= 0) html += '<p class="small neg" style="margin-top:10px">Tes charges fixes dépassent ton salaire : il faut d’abord les réduire pour pouvoir épargner.</p>';
+    if (after <= 0) html += '<p class="small neg" style="margin-top:10px">Tes charges fixes dépassent ' + (bc ? 'ton revenu moyen' : 'ton salaire') + ' : il faut d’abord les réduire pour pouvoir épargner.</p>';
     else if (per > after) {
       const mMin = Math.ceil(remaining / (after * 0.5));
       html += '<p class="small neg" style="margin-top:10px">C’est plus que ce qu’il te reste après tes charges fixes (' + money(after) + '). En mettant de côté la moitié de ce reste, tu y arriverais en ' + monthLabel(addMonths(ck, mMin - 1)).toLowerCase() + '.</p>';
@@ -871,8 +980,9 @@ function minPanelHTML(){
   } else {
     const per = income * 0.1;
     const m = Math.ceil(remaining / per);
-    html += '<p class="small">Sans date limite, le minimum conseillé est de mettre de côté 10&nbsp;% de ton salaire' + savedNote + ' :</p>' +
+    html += '<p class="small">Sans date limite, le minimum conseillé est de mettre de côté 10&nbsp;% de ' + incWord + savedNote + ' :</p>' +
       '<p class="minbig">' + money(Math.ceil(per)) + ' <span>par mois</span></p>' +
+      splitLine(per) +
       '<p class="small">À ce rythme, tu atteins ' + money(target) + ' en ' + monthLabel(addMonths(ck, m - 1)).toLowerCase() + ' (dans ' + dur(m) + '). Avec 20&nbsp;%, soit ' + money(Math.ceil(income * 0.2)) + ' par mois, ce serait dans ' + dur(Math.ceil(remaining / (income * 0.2))) + '.</p>';
   }
   html += '</div>';
@@ -882,7 +992,7 @@ function minPanelHTML(){
     const pct = per / income * 100;
     const tooMuch = after > 0 ? per > after : true;
     const chosen = curMonths === n;
-    return '<li><span><b>En ' + dur(n) + '</b><span class="' + (tooMuch ? 'neg' : 'muted') + '">' + Math.round(pct) + '&nbsp;% du salaire' + (tooMuch ? ', trop serré' : '') + '</span></span>' +
+    return '<li><span><b>En ' + dur(n) + '</b><span class="' + (tooMuch ? 'neg' : 'muted') + '">' + Math.round(pct) + '&nbsp;% ' + (bc ? 'du revenu moyen' : 'du salaire') + (tooMuch ? ', trop serré' : '') + '</span></span>' +
       '<strong>' + money(Math.ceil(per)) + '<small> /mois</small></strong>' +
       (chosen ? '<span class="picked">Choisi</span>' : '<button class="ghost" data-action="pickdur" data-months="' + n + '" aria-label="Choisir une durée de ' + dur(n) + '">Choisir</button>') + '</li>';
   }).join('');
@@ -891,6 +1001,17 @@ function minPanelHTML(){
   return html;
 }
 function updateMinPanel(){ const el = $('#min-panel'); if (el) el.innerHTML = minPanelHTML(); }
+
+function bonusSummary(d){
+  const b = d.bonus || {};
+  if (!b.on) return '';
+  const amt = num(b.amount), ms = (b.months || []).map(Number);
+  if (!(amt > 0) && !ms.length) return 'Indique le montant de ta prime, puis touche les mois où tu la reçois.';
+  if (!(amt > 0)) return 'Prime en ' + listMonths(ms) + '. Indique son montant.';
+  if (!ms.length) return 'Touche les mois où tu reçois ta prime.';
+  return 'Prime en ' + listMonths(ms) + ', soit ' + money(amt * ms.length, true) + ' par an. Ton revenu moyen est de ' + money(avgIncome(d)) + ' par mois. ' +
+    'L’appli compte ta prime ces mois-là et garde le même budget du quotidien toute l’année : les mois avec prime, tu mets plus de côté.';
+}
 
 function viewSettings(){
   if (!state.draft) state.draft = clone(state.settings || defaultSettings());
@@ -905,6 +1026,25 @@ function viewSettings(){
   const fixedSum = sum(d.fixed || [], f => num(f.amount));
   const reste = num(d.income) - fixedSum;
   const fmtIn = v => v ? String(v).replace('.', ',') : '';
+  if (!d.bonus) d.bonus = {on:false, amount:'', months:[]};
+  const b = d.bonus, bms = (b.months || []).map(Number);
+  const resteBonus = reste + num(b.amount);
+  const bonusHTML =
+    '<label class="check"><input type="checkbox" id="s-bonus" data-action="bonuson"' + (b.on ? ' checked' : '') + '> J’ai une prime qui tombe certains mois</label>' +
+    (b.on ? '<div class="bonusbox">' +
+      '<label class="lab" for="s-bonus-amt">Montant net de la prime (' + esc(sym) + ')</label>' +
+      '<input id="s-bonus-amt" class="field" data-draft="bonus.amount" data-num value="' + esc(fmtIn(b.amount)) + '" inputmode="decimal" placeholder="Ex. 400">' +
+      '<label class="lab" id="bm-l">Mois où tu la touches</label>' +
+      '<div class="monthgrid" role="group" aria-labelledby="bm-l">' +
+        MONTHS_SHORT.map((lab, i) => '<button type="button" data-action="bonusmonth" data-m="' + (i + 1) + '" aria-pressed="' + (bms.indexOf(i + 1) >= 0) + '" aria-label="' + esc(MONTHS_LONG[i]) + '">' + esc(lab) + '</button>').join('') +
+      '</div>' +
+      '<p class="hint" style="margin:10px 0 6px">Un mois sur deux, en un geste :</p>' +
+      '<div class="presets">' +
+        '<button type="button" class="ghost" data-action="bonuspreset" data-p="even">Févr., avr. … déc.</button>' +
+        '<button type="button" class="ghost" data-action="bonuspreset" data-p="odd">Janv., mars … nov.</button>' +
+      '</div>' +
+      '<p class="hint" id="bonus-sum" style="margin-top:10px">' + esc(bonusSummary(d)) + '</p>' +
+    '</div>' : '');
 
   return '<section aria-labelledby="g-h"><h2 id="g-h">Ton objectif</h2>' +
       '<label class="lab" for="s-name">Ce que tu veux atteindre</label>' +
@@ -923,12 +1063,15 @@ function viewSettings(){
     '<section class="block" aria-labelledby="b-h"><h2 id="b-h">Ton budget mensuel</h2>' +
       '<label class="lab" for="s-income">Salaire mensuel net (' + esc(sym) + ')</label>' +
       '<input id="s-income" class="field" data-draft="income" data-num value="' + esc(fmtIn(d.income)) + '" inputmode="decimal" placeholder="Ex. 1800">' +
+      (b.on ? '<p class="hint">Sans la prime : elle s’ajoute toute seule les mois où elle tombe.</p>' : '') +
+      bonusHTML +
       '<label class="lab">Charges fixes par mois</label>' +
       '<p class="hint" style="margin:0 0 8px">Loyer, crédit, assurances, forfait, abonnements… tout ce qui tombe chaque mois.</p>' +
       fixedRows +
       '<button class="ghost" data-action="addfixed" style="margin-top:4px">Ajouter une charge</button>' +
-      '<p class="total-line"><span class="muted">Total des charges</span><strong>' + money(fixedSum) + '</strong></p>' +
-      '<p class="total-line"><span class="muted">Reste après charges</span><strong class="' + (reste >= 0 ? 'pos' : 'neg') + '">' + money(reste) + '</strong></p>' +
+      '<p class="total-line"><span class="muted">Total des charges</span><strong id="tot-fixed">' + money(fixedSum) + '</strong></p>' +
+      '<p class="total-line"><span class="muted">Reste après charges' + (b.on ? ', sans prime' : '') + '</span><strong id="tot-left" class="' + (reste >= 0 ? 'pos' : 'neg') + '">' + money(reste) + '</strong></p>' +
+      (b.on ? '<p class="total-line"><span class="muted">Reste les mois avec prime</span><strong id="tot-left-bonus" class="' + (resteBonus >= 0 ? 'pos' : 'neg') + '">' + money(resteBonus) + '</strong></p>' : '') +
       '<label class="lab" for="s-cur">Devise</label>' +
       '<select id="s-cur" class="field" data-draft="currency">' + CURRENCIES.map(c => '<option value="' + c[0] + '"' + (d.currency === c[0] ? ' selected' : '') + '>' + esc(c[1]) + '</option>').join('') + '</select>' +
     '</section>' +
@@ -991,9 +1134,14 @@ function toast(msg, undo){
 
 function monthDoc(k){
   const s = ensureSettings();
-  if (!state.months[k]) state.months[k] = { month:k, income:num(s.income), fixedTotal:fixedTotal(), entries:[] };
-  if (k === curKey()) { state.months[k].income = num(s.income); state.months[k].fixedTotal = fixedTotal(); }
-  return state.months[k];
+  if (!state.months[k]) state.months[k] = { month:k, income:plannedIncome(k, s), bonus:bonusFor(k, s), fixedTotal:fixedTotal(), entries:[] };
+  const doc = state.months[k];
+  if (k === curKey()) {
+    // Mois en cours : on suit les réglages, sauf si le salaire a été corrigé à la main
+    if (!doc.incomeManual) { doc.income = plannedIncome(k, s); doc.bonus = bonusFor(k, s); }
+    doc.fixedTotal = fixedTotal();
+  }
+  return doc;
 }
 
 function addEntry(){
@@ -1038,11 +1186,16 @@ function saveSettings(){
   d.goal.initial = r2(num(d.goal.initial));
   d.goal.monthlyTarget = r2(num(d.goal.monthlyTarget));
   d.income = r2(num(d.income));
+  const bz = d.bonus || {};
+  d.bonus = { on:!!bz.on, amount:r2(num(bz.amount)),
+    months:(bz.months || []).map(Number).filter((m, i, a) => m >= 1 && m <= 12 && a.indexOf(m) === i).sort((x, y) => x - y) };
   d.fixed = (d.fixed || []).filter(f => (f.name || '').trim() || num(f.amount)).map(f => ({ id:f.id, name:(f.name || '').trim() || 'Charge', amount:r2(num(f.amount)) }));
   if (!d.startMonth) d.startMonth = curKey();
   if (!d.startDate) d.startDate = d.startMonth === curKey() ? todayStr() : d.startMonth + '-01';
   if (!(d.goal.target > 0)) { toast('Indique le montant à atteindre.'); const el = $('#s-target'); if (el) el.focus(); return; }
   if (d.goal.deadline && d.goal.deadline < todayStr()) { toast('La date limite doit être dans le futur.'); return; }
+  if (d.bonus.on && !(d.bonus.amount > 0)) { toast('Indique le montant de ta prime.'); const el = $('#s-bonus-amt'); if (el) el.focus(); return; }
+  if (d.bonus.on && !d.bonus.months.length) { toast('Choisis les mois où tu touches ta prime.'); return; }
   state.settings = d;
   fmtCache = {};
   persist('settings');
@@ -1062,6 +1215,31 @@ function fixSaved(){
   persist('settings');
   render({fresh:true});
   toast('Montant épargné recalé à ' + money(v));
+}
+
+// Corrige le salaire réellement reçu un mois donné (prime comprise)
+function fixIncome(){
+  const el = $('#fix-income'); if (!el) return;
+  if (!el.value.trim()) { el.focus(); return; }
+  const v = r2(num(el.value));
+  if (v < 0) { el.focus(); toast('Saisis un montant positif.'); return; }
+  const k = state.viewMonth;
+  const doc = monthDoc(k);
+  if (!doc.incomeManual) { doc.autoIncome = doc.income; doc.autoBonus = doc.bonus; }
+  doc.income = v; doc.incomeManual = true;
+  persist('m-' + k);
+  render({fresh:true});
+  toast('Salaire de ' + monthLabel(k).toLowerCase() + ' : ' + money(v));
+}
+function resetIncome(){
+  const k = state.viewMonth, doc = state.months[k]; if (!doc) return;
+  doc.income = doc.autoIncome != null ? doc.autoIncome : plannedIncome(k);
+  doc.bonus = doc.autoBonus != null ? doc.autoBonus : bonusFor(k);
+  delete doc.incomeManual; delete doc.autoIncome; delete doc.autoBonus;
+  if (k === curKey()) monthDoc(k);
+  persist('m-' + k);
+  render({fresh:true});
+  toast('Salaire prévu rétabli');
 }
 
 function resetAll(){
@@ -1229,6 +1407,17 @@ document.addEventListener('click', e => {
   else if (a === 'addfixed') { state.draft.fixed = state.draft.fixed || []; const id = newId(); state.draft.fixed.push({id, name:'', amount:''}); render(); const el = document.querySelector('[data-fixed="' + id + '"][data-k="name"]'); if (el) el.focus(); }
   else if (a === 'delfixed') { state.draft.fixed = state.draft.fixed.filter(f => f.id !== b.dataset.id); render(); }
   else if (a === 'savesettings') saveSettings();
+  else if (a === 'bonuson') { const d = state.draft; if (d) { d.bonus = d.bonus || {on:false, amount:'', months:[]}; d.bonus.on = !!b.checked; render(); } }
+  else if (a === 'bonusmonth') {
+    const d = state.draft; if (d && d.bonus) {
+      const m = parseInt(b.dataset.m, 10), ms = (d.bonus.months || []).map(Number);
+      d.bonus.months = ms.indexOf(m) >= 0 ? ms.filter(x => x !== m) : ms.concat([m]).sort((x, y) => x - y);
+      render();
+    }
+  }
+  else if (a === 'bonuspreset') { const d = state.draft; if (d && d.bonus) { d.bonus.months = b.dataset.p === 'even' ? [2, 4, 6, 8, 10, 12] : [1, 3, 5, 7, 9, 11]; render(); } }
+  else if (a === 'fixincome') fixIncome();
+  else if (a === 'resetincome') resetIncome();
   else if (a === 'pickdur') { const n = parseInt(b.dataset.months, 10); if (state.draft && n > 0) { state.draft.goal.deadline = lastDayOf(addMonths(curKey(), n - 1)); render(); toast('Date limite fixée au ' + dateLong(state.draft.goal.deadline)); } }
   else if (a === 'fixsaved') fixSaved();
   else if (a === 'reset') resetAll();
@@ -1244,7 +1433,7 @@ document.addEventListener('input', e => {
   const el = e.target;
   if (el.dataset && el.dataset.draft && state.draft) {
     setDraft(el.dataset.draft, el.value);
-    if (el.dataset.draft === 'income') updateTotals();
+    if (el.dataset.draft === 'income' || el.dataset.draft === 'bonus.amount') updateTotals();
     updateMinPanel();
   } else if (el.dataset && el.dataset.fixed && state.draft) {
     const f = state.draft.fixed.find(x => x.id === el.dataset.fixed);
@@ -1258,15 +1447,17 @@ document.addEventListener('change', e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && (e.target.id === 'add-amount' || e.target.id === 'add-note')) { e.preventDefault(); addEntry(); }
+  else if (e.key === 'Enter' && e.target.id === 'fix-income') { e.preventDefault(); fixIncome(); }
 });
 function updateTotals(){
-  const lines = document.querySelectorAll('.total-line strong');
-  if (lines.length < 2 || !state.draft) return;
-  const fs = sum(state.draft.fixed || [], f => num(f.amount));
-  const r = num(state.draft.income) - fs;
-  lines[0].textContent = money(fs);
-  lines[1].textContent = money(r);
-  lines[1].className = r >= 0 ? 'pos' : 'neg';
+  const d = state.draft; if (!d) return;
+  const fs = sum(d.fixed || [], f => num(f.amount));
+  const r = num(d.income) - fs;
+  const set = (id, v, signed) => { const el = document.getElementById(id); if (!el) return; el.textContent = money(v); if (signed) el.className = v >= 0 ? 'pos' : 'neg'; };
+  set('tot-fixed', fs);
+  set('tot-left', r, true);
+  set('tot-left-bonus', r + num(d.bonus && d.bonus.amount), true);
+  const bs = document.getElementById('bonus-sum'); if (bs) bs.textContent = bonusSummary(d);
 }
 
 // Passage à minuit ou retour sur l'appli : on recalcule la journée
