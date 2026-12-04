@@ -1,6 +1,6 @@
 // Carnet d'épargne : fonctionnement hors ligne.
 // Les données de l'utilisateur ne passent jamais par ce fichier : elles restent dans le téléphone.
-const CACHE = 'carnet-epargne-v2';
+const CACHE = 'carnet-epargne-v3';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', event => {

@@ -539,6 +539,11 @@ function compute(){
   else if (rate <= 0) reachable = false;
   else { monthsNeeded = Math.max(1, Math.ceil(remainingStart / rate)); etaKey = addMonths(ck, monthsNeeded - 1); }
   const delay = (etaKey && deadlineKey && !deadlinePassed && remaining > 0) ? mdiff(deadlineKey, etaKey) : null;
+  // Date d'arrivée si tu suis ton plan : elle bouge dès que tu changes l'épargne visée par mois.
+  // (La date « à ton rythme réel » ci-dessus, elle, ne bouge que quand tes dépenses changent.)
+  let planEtaKey = null, planMonths = null;
+  if (remaining <= 0) planEtaKey = ck;
+  else if (requiredAvg > 0) { planMonths = Math.max(1, Math.ceil(remainingStart / requiredAvg - 1e-9)); planEtaKey = addMonths(ck, planMonths - 1); }
 
   const pct = target > 0 ? Math.max(0, Math.min(100, saved / target * 100)) : 0;
   const endOfMonth = savedStart + curProjected;
@@ -547,7 +552,7 @@ function compute(){
 
   return { s, g, ck, past, pastSavings, target, saved, remaining, savedStart, remainingStart, curMoves, endOfMonth, cur, day, n, deadlineKey, monthsLeft, deadlinePassed,
     required, requiredAvg, avgInc, rateMonths: recent.length, requiredNow, available, variableBudget, spentBefore, spentToday, daysLeft, todayBudget, leftToday, leftMonth, plannedDaily,
-    curProjected, rate, rateFromPast, enough, elapsed, etaKey, reachable, monthsNeeded, delay, pct, plannedPct };
+    curProjected, rate, rateFromPast, enough, elapsed, etaKey, reachable, monthsNeeded, delay, planEtaKey, planMonths, pct, plannedPct };
 }
 
 function status(c){
@@ -839,24 +844,32 @@ function viewGoal(){
     } else facts.push(['À mettre de côté par mois', money(c.requiredAvg)]);
     facts.push(['Soit par jour', money(c.requiredAvg / 30.44)]);
     if (c.avgInc > 0) facts.push([hasBonus ? 'Part de ton revenu moyen' : 'Part de ton salaire', Math.round(c.requiredAvg / c.avgInc * 100) + ' %']);
+    // Avec une date limite, la date du plan est la date visée (déjà affichée)
+    if (c.remaining > 0 && !c.deadlineKey && c.planEtaKey) facts.push(['Date d’arrivée avec ton plan', monthLabel(c.planEtaKey)]);
   }
   if (hasBonus) facts.push(['Revenu moyen, prime comprise', money(c.avgInc) + ' par mois']);
-  if (c.rate == null) facts.push(['Ton rythme d’épargne', 'Calculé après 7 jours de suivi']);
-  else facts.push([c.rateFromPast ? 'Ton rythme (moyenne sur ' + c.rateMonths + ' mois)' : 'Ton rythme estimé', money(c.rate) + ' par mois']);
-  if (c.remaining > 0 && c.rate != null) facts.push(['Date estimée à ce rythme', c.reachable ? monthLabel(c.etaKey) : 'Pas atteignable']);
+  if (c.rate == null) facts.push(['Ton rythme réel', 'Calculé après 7 jours de suivi']);
+  else facts.push([c.rateFromPast ? 'Ton rythme réel (moyenne sur ' + c.rateMonths + ' mois)' : 'Ton rythme réel estimé', money(c.rate) + ' par mois']);
+  if (c.remaining > 0 && c.rate != null) facts.push(['Date estimée à ton rythme réel', c.reachable ? monthLabel(c.etaKey) : 'Pas atteignable']);
+  const rateNote = (c.remaining > 0 && c.rate != null) ? '<p class="hint">Ton rythme réel vient de ce que tu as vraiment mis de côté : salaire, moins charges fixes et dépenses notées. Il ne change pas quand tu modifies ton plan, seulement quand tes dépenses baissent ou augmentent.</p>' : '';
 
   // Explication
   let ex = '', exBad = false;
   if (c.remaining <= 0) ex = 'Tu as atteint ton objectif. Tu peux en fixer un nouveau dans les réglages.';
   else if (!c.reachable && c.rate != null) { exBad = true; ex = 'À ton rythme actuel, tu n’économises pas : tes dépenses et charges dépassent tes revenus. Regarde la répartition de tes dépenses dans l’onglet Mois pour trouver où réduire.'; }
-  else if (c.rate == null && !c.deadlinePassed) ex = 'Note tes dépenses chaque jour : après 7 jours de suivi, l’appli estime ton rythme réel et ta date d’arrivée. En attendant, respecte ton budget du jour pour rester dans le plan.';
+  else if (c.rate == null && !c.deadlinePassed) ex = (c.planEtaKey && !c.deadlineKey ? 'Si tu suis ton plan, tu atteins ton objectif en ' + monthLabel(c.planEtaKey).toLowerCase() + ' (dans ' + dur(c.planMonths) + '). ' : '') + 'Note tes dépenses chaque jour : après 7 jours de suivi, l’appli estime ton rythme réel et ta date d’arrivée. En attendant, respecte ton budget du jour pour rester dans le plan.';
   else if (c.deadlinePassed) { exBad = true; ex = 'La date visée est passée. Choisis une nouvelle date dans les réglages pour recalculer ton plan.'; }
   else if (c.deadlineKey) {
     const gap = c.requiredAvg - c.rate;
     if (c.delay > 0) { exBad = true; ex = 'Pour arriver à temps, il te faudrait économiser environ ' + money(Math.max(gap, 0), true) + ' de plus par mois, soit à peu près ' + money(Math.max(gap, 0) / 30.44) + ' de moins dépensés chaque jour.'; }
     else ex = 'Tu es sur la bonne voie. En gardant ce rythme, tu atteins ton objectif en ' + monthLabel(c.etaKey).toLowerCase() + (c.delay < 0 ? ', soit ' + dur(c.delay) + ' avant la date visée.' : ', comme prévu.');
+  } else if (c.requiredAvg > 0) {
+    // Sans date limite mais avec une épargne visée par mois : on compare le plan et le rythme réel
+    const gap = c.requiredAvg - c.rate;
+    if (gap > 0.5) { exBad = true; ex = 'Avec ton plan de ' + money(c.requiredAvg, true) + ' par mois, tu arriverais en ' + monthLabel(c.planEtaKey).toLowerCase() + '. Mais pour l’instant tu mets de côté ' + money(c.rate, true) + ' par mois : à ce rythme, il te faut encore ' + dur(c.monthsNeeded) + '. Ton budget du jour a été recalculé avec ton plan : en le respectant, ton rythme réel montera et la date estimée se rapprochera.'; }
+    else ex = 'Tu mets de côté au moins autant que ton plan. À ce rythme, tu atteins ton objectif en ' + monthLabel(c.etaKey).toLowerCase() + ' (dans ' + dur(c.monthsNeeded) + ').';
   } else {
-    ex = 'À ce rythme, il te faut encore ' + dur(c.monthsNeeded) + ' pour atteindre ton objectif. Ajoute une date limite dans les réglages pour obtenir un budget journalier adapté.';
+    ex = 'À ce rythme, il te faut encore ' + dur(c.monthsNeeded) + ' pour atteindre ton objectif. Indique une épargne visée par mois ou une date limite dans les réglages pour obtenir un budget journalier adapté.';
   }
 
   // Paliers
@@ -883,6 +896,7 @@ function viewGoal(){
   return heroHTML(c) +
     '<section class="block" aria-labelledby="pl-h"><h2 id="pl-h">Ton plan</h2>' +
       '<dl class="facts">' + facts.map(f => '<div><dt>' + esc(f[0]) + '</dt><dd>' + esc(f[1]) + '</dd></div>').join('') + '</dl>' +
+      rateNote +
       '<p class="explain' + (exBad ? ' bad' : '') + '">' + esc(ex) + '</p>' +
     '</section>' +
     '<section class="block" aria-labelledby="mi-h"><h2 id="mi-h">Paliers</h2><ul class="miles">' + miles + '</ul></section>' +
